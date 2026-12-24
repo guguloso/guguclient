@@ -33,6 +33,7 @@ const GAME_JOINING_UNIVERSE_ENTRY: &str = "[FLog::GameJoinLoadTime] Report game_
 const GAME_JOINING_UDMUX_ENTRY: &str = "[FLog::Network] UDMUX Address = ";
 const GAME_JOINED_ENTRY: &str = "[FLog::Network] serverId:";
 const GAME_DISCONNECTED_ENTRY: &str = "[FLog::Network] Time to disconnect replication data:";
+const DISCONNECT_REASON_ENTRY: &str = "[FLog::Network] Sending disconnect with reason: ";
 const GAME_LEAVING_ENTRY: &str = "[FLog::SingleSurfaceApp] leaveUGCGameInternal";
 const RETURN_TO_LUA_APP_ENTRY: &str = "[FLog::SingleSurfaceApp] returnToLuaApp";
 const GAME_TELEPORTING_ENTRY_A: &str = "[FLog::GameJoinUtil] GameJoinUtil::initiateTeleportToPlace";
@@ -95,6 +96,8 @@ struct Tracking {
     history: Vec<History>,
     disconnect_generation: u64,
     disconnect_pending: bool,
+    /// Roblox error code of the last disconnect (277 = lost connection…).
+    disconnect_code: Option<u32>,
 }
 
 #[derive(Default)]
@@ -108,6 +111,7 @@ enum Effect {
     Changed,
     Discord,
     SessionEnded(Value),
+    Joined(u64, String),
     Bloxstrap(Value),
 }
 
@@ -323,8 +327,14 @@ fn finalize(state: &AppState, id: &str, t: &mut Tracking, reason: &str, replayin
     if !replaying {
         let mut payload = history_json(id, &t.name, &entry);
         payload["reason"] = json!(reason);
+        payload["disconnectCode"] = json!(t.disconnect_code.take());
         effects.push(Effect::SessionEnded(payload));
     }
+}
+
+fn disconnect_code(message: &str) -> Option<u32> {
+    let rest = message.strip_prefix(DISCONNECT_REASON_ENTRY)?;
+    rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
 fn is_join_start(message: &str) -> bool {
@@ -363,6 +373,10 @@ fn pre_join(id: &str, t: &mut Tracking, message: &str) {
 
 /// `readLogEntry`: the session state machine.
 fn read_log(state: &Arc<AppState>, id: &str, t: &mut Tracking, message: &str, replaying: bool, effects: &mut Vec<Effect>) {
+    if let Some(code) = disconnect_code(message) {
+        t.disconnect_code = Some(code);
+        return;
+    }
     if message.starts_with(GAME_LEAVING_ENTRY) || message.starts_with(RETURN_TO_LUA_APP_ENTRY) {
         if t.current.place_id != 0 && t.in_game {
             finalize(state, id, t, "leave", replaying, effects);
@@ -404,6 +418,10 @@ fn read_log(state: &Arc<AppState>, id: &str, t: &mut Tracking, message: &str, re
         }
         t.in_game = true;
         t.current.joined_at = Some(now_millis());
+        t.disconnect_code = None;
+        if !replaying {
+            effects.push(Effect::Joined(t.current.place_id, t.current.job_id.clone()));
+        }
         tracing::info!("[Activity] {id}: joined placeId={} jobId={} serverType={}", t.current.place_id, t.current.job_id, t.current.server_type);
         effects.push(Effect::Discord);
         effects.push(Effect::Changed);
@@ -532,6 +550,7 @@ fn run_effects(state: &Arc<AppState>, effects: Vec<Effect>) {
                 crate::services::macros::on_activity_changed(state);
             }
             Effect::Discord => update_discord(state),
+            Effect::Joined(place, job) => crate::services::tools::regions::on_joined(state, place, job),
             Effect::Bloxstrap(message) => crate::services::discord_rpc::process_bloxstrap_message(state, message),
             Effect::SessionEnded(payload) => {
                 crate::services::launch::on_session_ended(state, &payload);
@@ -578,6 +597,7 @@ pub fn start_tracking(state: &Arc<AppState>, id: &str, context: Option<Value>) {
             history: retained.map(|r| r.1).unwrap_or_default(),
             disconnect_generation: 0,
             disconnect_pending: false,
+            disconnect_code: None,
         };
         if let Some(ctx) = &context {
             if let Some(s) = ctx.get("serverType").and_then(Value::as_str) {
@@ -682,6 +702,8 @@ mod tests {
         let caps = JOINING.captures("[FLog::Output] ! Joining game '0123abcd-0123-0123-0123-0123456789ab' place 189707 at 10.0.0.1").unwrap();
         assert_eq!(&caps[2], "189707");
         assert_eq!(&caps[3], "10.0.0.1");
+        assert_eq!(disconnect_code("[FLog::Network] Sending disconnect with reason: 277"), Some(277));
+        assert_eq!(disconnect_code("[FLog::Network] serverId: 277"), None);
         assert!(JOINED.is_match("[FLog::Network] serverId: 10.0.0.1|53640"));
         assert!(validate_bloxstrap(&json!({ "command": "SetLaunchData", "data": "x" })).is_some());
         assert!(validate_bloxstrap(&json!({ "command": "SetRichPresence", "data": { "timeStart": -1 } })).is_none());

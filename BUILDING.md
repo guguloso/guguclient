@@ -34,6 +34,8 @@ cd ..\setup
 cargo build --release
 ```
 
+The setup also accepts `--silent`, `--uninstall` and `--update`. To see its screens without Windows, run `GUGU_PREVIEW_DIR=<folder> cargo test` in `setup/`; every screen is saved as PNG.
+
 On machines with little RAM, add `-j 2` to limit parallel compilation.
 
 ## Development
@@ -55,4 +57,4 @@ cargo test --lib
 
 ## Releases and auto-update
 
-The built-in updater reads the latest release of `guguloso/guguclient` on GitHub and downloads the first `.exe` asset whose version is newer than the running one. To publish an update, bump `version` in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and `setup/Cargo.toml`, and push a tag `v<version>` (the Release workflow builds and attaches `GuguClient-Setup-windows-x64.exe`).
+The built-in updater reads the latest release of `guguloso/guguclient` on GitHub and downloads the first `.exe` asset whose version is newer than the running one, checks its SHA-256 and runs it with `--update`. To publish an update, bump `version` in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and `setup/Cargo.toml`, and push a tag `v<version>` (the Release workflow builds and attaches `GuguClient-Setup-windows-x64.exe`).

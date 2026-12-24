@@ -1,6 +1,6 @@
 [package]
 name = "gugu-client"
-version = "1.1.0"
+version = "1.2.0"
 description = "Gugu Client for Roblox — native Rust runtime (Tauri)"
 authors = ["guguloso"]
 edition = "2021"
@@ -75,6 +75,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
     "Win32_System_Time",
 ] }
 

@@ -1,7 +1,8 @@
 //! Self-updater (`updater:*`). Port of the Gugu `UpdaterService`: checks the
 //! latest GitHub release of `guguloso/guguclient`, downloads its `.exe` with
-//! progress, and swaps the binary through a detached script once the user
-//! is at the app (window focused) or asked for it.
+//! progress, checks it against the SHA-256 GitHub publishes and runs it with
+//! `--update`: the setup waits for this process to quit, replaces the
+//! launcher and opens it again. Never while a game is open, unless asked.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tauri::Manager;
 use tokio::io::AsyncWriteExt;
 
@@ -24,7 +26,7 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const PROGRESS_REPORT_EVERY: Duration = Duration::from_millis(150);
 const STATE_CHANGED: &str = "updater:stateChanged";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-const PROCESS_NAME: &str = "GuguClient.exe";
+const DOWNLOAD_PREFIX: &str = "GuguClient-Update-";
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,6 +94,44 @@ struct Asset {
     browser_download_url: Option<String>,
     #[serde(default)]
     size: Option<u64>,
+    /// `sha256:<hex>`, computed by GitHub on upload.
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+/// The setup of a newer release.
+struct Update {
+    version: String,
+    url: String,
+    size: u64,
+    sha256: Option<String>,
+}
+
+fn parse_digest(digest: Option<&str>) -> Option<String> {
+    let hex = digest?.strip_prefix("sha256:")?;
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_ascii_lowercase())
+}
+
+/// Refuses a truncated or altered download.
+fn verify(update: &Update, received: u64, sha256: &str) -> Result<(), String> {
+    if update.size > 0 && received != update.size {
+        return Err(format!("Incomplete download: {received} of {} bytes", update.size));
+    }
+    match &update.sha256 {
+        Some(expected) if expected != sha256 => Err("The downloaded update does not match its checksum".into()),
+        _ => Ok(()),
+    }
+}
+
+/// Installers left in the temp folder by earlier updates.
+fn remove_old_downloads() {
+    for entry in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let version = name.strip_prefix(DOWNLOAD_PREFIX).and_then(|n| n.strip_suffix(".exe"));
+        if version.is_some_and(|v| compare_semver(v, CURRENT_VERSION).is_le()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// `compareSemver`: numeric `major.minor.patch...`, ignores `v` and `-pre`.
@@ -150,6 +190,7 @@ impl UpdaterService {
             return;
         }
         let state = Arc::clone(state);
+        tauri::async_runtime::spawn_blocking(remove_old_downloads);
         tauri::async_runtime::spawn(async move {
             loop {
                 check_for_updates(&state, false).await;
@@ -280,13 +321,13 @@ pub async fn check_for_updates(state: &Arc<AppState>, user_initiated: bool) {
 
     match find_update(state).await {
         Ok(None) => updater.on_update_not_available(state),
-        Ok(Some((version, url, size))) => on_update_available(state, version, url, size),
+        Ok(Some(update)) => on_update_available(state, update),
         Err(error) => updater.handle_error(state, &error),
     }
 }
 
-/// Queries the latest release; `Some((version, exe_url, size))` when newer.
-async fn find_update(state: &AppState) -> AppResult<Option<(String, String, u64)>> {
+/// Queries the latest release; `Some` when it is newer than this build.
+async fn find_update(state: &AppState) -> AppResult<Option<Update>> {
     let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
     tracing::info!("[Updater] Checking GitHub releases at {api_url}");
     let response = state
@@ -324,15 +365,19 @@ async fn find_update(state: &AppState) -> AppResult<Option<(String, String, u64)
                 "Release {raw_tag} does not include an .exe update asset"
             ))
         })?;
-    let url = asset.browser_download_url.unwrap_or_default();
-    Ok(Some((latest.to_owned(), url, asset.size.unwrap_or(0))))
+    Ok(Some(Update {
+        version: latest.to_owned(),
+        size: asset.size.unwrap_or(0),
+        sha256: parse_digest(asset.digest.as_deref()),
+        url: asset.browser_download_url.unwrap_or_default(),
+    }))
 }
 
-fn on_update_available(state: &Arc<AppState>, version: String, url: String, size: u64) {
+fn on_update_available(state: &Arc<AppState>, update: Update) {
     let updater = &state.updater;
     updater.inner.lock().checking_lock = false;
-    tracing::info!("[Updater] Update available: {version} (current={CURRENT_VERSION})");
-    let target = version.clone();
+    tracing::info!("[Updater] Update available: {} (current={CURRENT_VERSION})", update.version);
+    let target = update.version.clone();
     updater.patch(state, |s| {
         s.status = "available";
         s.checking = false;
@@ -353,15 +398,16 @@ fn on_update_available(state: &Arc<AppState>, version: String, url: String, size
     updater.patch(state, |s| s.status = "downloading");
     let state = Arc::clone(state);
     tauri::async_runtime::spawn(async move {
-        match download(&state, &url, &version, size).await {
+        match download(&state, &update).await {
             Ok(path) => on_update_downloaded(&state, path),
             Err(error) => state.updater.handle_error(&state, &error),
         }
     });
 }
 
-async fn download(state: &AppState, url: &str, version: &str, expected: u64) -> AppResult<PathBuf> {
-    let dest = std::env::temp_dir().join(format!("GuguClient-Update-{version}.exe"));
+async fn download(state: &AppState, update: &Update) -> AppResult<PathBuf> {
+    let Update { version, url, size, .. } = update;
+    let dest = std::env::temp_dir().join(format!("{DOWNLOAD_PREFIX}{version}.exe"));
     tracing::info!("[Updater] Downloading {url} -> {}", dest.display());
     let mut response = state
         .roblox
@@ -380,11 +426,13 @@ async fn download(state: &AppState, url: &str, version: &str, expected: u64) -> 
     let total = response
         .content_length()
         .filter(|n| *n > 0)
-        .unwrap_or(expected);
+        .unwrap_or(*size);
     let mut file = tokio::fs::File::create(&dest).await?;
+    let mut hasher = Sha256::new();
     let (mut transferred, mut last_bytes, mut last_time) = (0u64, 0u64, Instant::now());
     while let Some(chunk) = response.chunk().await? {
         file.write_all(&chunk).await?;
+        hasher.update(&chunk);
         transferred += chunk.len() as u64;
         let elapsed = last_time.elapsed();
         if elapsed >= PROGRESS_REPORT_EVERY || (total > 0 && transferred >= total) {
@@ -413,6 +461,12 @@ async fn download(state: &AppState, url: &str, version: &str, expected: u64) -> 
         }
     }
     file.flush().await?;
+    drop(file);
+    let sha256: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if let Err(message) = verify(update, transferred, &sha256) {
+        let _ = tokio::fs::remove_file(&dest).await;
+        return Err(AppError::Message(message));
+    }
     Ok(dest)
 }
 
@@ -452,7 +506,10 @@ fn try_install_downloaded(state: &Arc<AppState>) {
     let can_update = bypass
         || window_focused(state, crate::UPDATER_WINDOW)
         || window_focused(state, crate::MAIN_WINDOW);
-    if !(can_update || user_initiated) {
+    // Restarting would drop playtime, presence and rejoin for an open game; the
+    // next focus or 15-minute check after it closes installs the update.
+    let playing = !state.running.ids().is_empty();
+    if !user_initiated && (playing || !can_update) {
         updater.inner.lock().notified_deferred_install = true;
         return;
     }
@@ -460,54 +517,32 @@ fn try_install_downloaded(state: &Arc<AppState>) {
     quit_and_install(state);
 }
 
-/// Hands the downloaded exe to a detached script that waits for this
-/// process to exit, optionally replaces the portable exe, and relaunches.
+/// Starts the downloaded setup and quits, so it can replace this exe.
 fn quit_and_install(state: &AppState) {
+    let Some(setup) = state.updater.inner.lock().downloaded_path.clone() else {
+        tracing::error!("[Updater] No downloaded file found for installation");
+        return;
+    };
     state.updater.patch(state, |s| {
         s.status = "installing";
         s.checking = false;
         s.error = None;
     });
     tracing::info!("[Updater] Quitting and installing downloaded update");
+    if let Err(error) = std::process::Command::new(&setup).arg("--update").spawn() {
+        // Keep running; the next check downloads it again.
+        {
+            let mut inner = state.updater.inner.lock();
+            inner.update_downloaded = false;
+            inner.downloaded_path = None;
+        }
+        state.updater.handle_error(state, &AppError::Message(format!("Could not start the update: {error}")));
+        return;
+    }
     if let Some(window) = state.app.get_webview_window(crate::UPDATER_WINDOW) {
         let _ = window.hide();
     }
-    let Some(exe) = state.updater.inner.lock().downloaded_path.clone() else {
-        tracing::error!("[Updater] No downloaded file found for installation");
-        return;
-    };
-    if let Err(error) = launch_install_script(&exe) {
-        tracing::error!(%error, "[Updater] Failed to launch update installer script");
-    }
     state.app.exit(0);
-}
-
-fn launch_install_script(exe: &std::path::Path) -> std::io::Result<()> {
-    let exe = exe.display();
-    let millis = crate::util::now_millis();
-    let script = std::env::temp_dir().join(format!("gugu-apply-update-{millis}.cmd"));
-    let copy_lines = match std::env::var("GUGU_PORTABLE_EXE") {
-        Ok(portable) if std::path::Path::new(&portable).exists() => format!(
-            "copy /y \"{exe}\" \"{portable}\" >nul 2>&1\r\nif not errorlevel 1 set \"LAUNCH_TARGET={portable}\"\r\n"
-        ),
-        _ => String::new(),
-    };
-    let content = format!(
-        "@echo off\r\nset \"LAUNCH_TARGET={exe}\"\r\n:waitloop\r\ntimeout /t 1 /nobreak >nul\r\n\
-         tasklist /fi \"imagename eq {PROCESS_NAME}\" 2>nul | find /i \"{PROCESS_NAME}\" >nul\r\n\
-         if not errorlevel 1 goto waitloop\r\n{copy_lines}start \"\" \"%LAUNCH_TARGET%\"\r\ndel \"%~f0\"\r\n"
-    );
-    std::fs::write(&script, content)?;
-    let mut command = std::process::Command::new("cmd.exe");
-    command.arg("/c").arg(&script);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
-    }
-    command.spawn().map(drop)
 }
 
 pub fn register(router: &mut Router) {
@@ -527,7 +562,7 @@ pub fn register(router: &mut Router) {
 
 #[cfg(test)]
 mod tests {
-    use super::compare_semver;
+    use super::*;
     use std::cmp::Ordering::*;
 
     #[test]
@@ -536,5 +571,17 @@ mod tests {
         assert_eq!(compare_semver("v1.0.16", "1.0.16"), Equal);
         assert_eq!(compare_semver("1.1", "1.0.99"), Greater);
         assert_eq!(compare_semver("1.0.16-beta", "1.0.16"), Equal);
+    }
+    #[test]
+    fn downloads_are_verified() {
+        let hash = "4FFB102D54A52D7D3DEBF1BAD5B4B13C1599978DCCFD4AB8E62D38C6D9FB8233";
+        let digest = parse_digest(Some(&format!("sha256:{hash}")));
+        assert_eq!(digest.as_deref(), Some(hash.to_lowercase().as_str()));
+        assert_eq!(parse_digest(Some("md5:abc")), None);
+        assert_eq!(parse_digest(None), None);
+        let update = Update { version: "9.9.9".into(), url: String::new(), size: 10, sha256: digest };
+        assert!(verify(&update, 10, &hash.to_lowercase()).is_ok());
+        assert!(verify(&update, 9, &hash.to_lowercase()).is_err());
+        assert!(verify(&update, 10, "00").is_err());
     }
 }

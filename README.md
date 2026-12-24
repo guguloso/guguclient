@@ -43,6 +43,9 @@
 - **Mods**: custom cursors, sounds, fonts and game assets per instance
 - **Deep links**: `roblox://` support — click Play on the Roblox website and launch through Gugu Client
 - **Macros**: record, bind and share macros per game
+- **Roblox settings**: edit and lock the in-game options (FPS limit, graphics, volume, sensitivity) from the launcher
+- **Tools**: open windows with memory and uptime, window grid, automatic rejoin, stream mode, companion apps, desktop shortcuts and diagnostics
+- **Server regions**: see where each public server is and filter by region
 
 ### Social
 - **Friends &amp; presence**: see who is online and join their game in one click
@@ -124,7 +127,7 @@ The executable is written to `src-tauri/target/release/GuguClient.exe`. See [BUI
 
 ## Licensing
 
-Custom additions and build tooling in this repository are licensed under the [MIT License](./LICENSE).
+Custom additions and build tooling in this repository are licensed under the [MIT License](./LICENSE). The projects that inspired the player tools are credited in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
 
 ## Stargazing
 

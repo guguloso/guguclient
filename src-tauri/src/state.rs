@@ -68,6 +68,7 @@ pub struct AppState {
     pub captures: crate::services::captures::CapturesState,
     pub macros: crate::services::macros::MacrosState,
     pub game_communities: Arc<crate::services::communities::GameCommunityIndex>,
+    pub tools: crate::services::tools::ToolsState,
 }
 
 impl AppState {
@@ -135,6 +136,7 @@ impl AppState {
             captures: Default::default(),
             macros: Default::default(),
             game_communities: Default::default(),
+            tools: Default::default(),
             app,
             events,
             roblox,
@@ -158,6 +160,12 @@ impl AppState {
         self.discovery.clear_cache();
         self.game_lists.clear_cache();
         self.catalog.clear_cache();
+    }
+
+    /// The UI language in use: `pt-BR`, `es` or `en`.
+    pub fn language(&self) -> String {
+        let setting = self.settings.get("language");
+        Self::resolve_effective_language(setting.as_ref().and_then(Value::as_str).unwrap_or("system"))
     }
 
     fn resolve_effective_language(setting: &str) -> String {
@@ -200,6 +208,7 @@ impl AppState {
             crate::services::game_avatar::start_recovery(&state);
             crate::services::protocol::sync_handlers(&state).await;
             crate::services::version_maintenance::cleanup_on_startup(&state);
+            crate::services::tools::start(&state);
             let argv: Vec<String> = std::env::args().collect();
             if let Some(path) = crate::services::macros::lrmacro_from_argv(&argv) {
                 crate::services::macros::stage_import_from_file(&state, &path);

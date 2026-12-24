@@ -76,6 +76,8 @@ pub struct LaunchService {
     /// Serializes single-instance close-and-spawn steps.
     single_instance_chain: tokio::sync::Mutex<()>,
     updating: Mutex<(usize, Vec<String>)>,
+    /// Last automatic rejoin per instance, to avoid reconnect loops.
+    rejoined: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 impl LaunchService {
@@ -899,6 +901,10 @@ fn handle_exit(state: &AppState, id: &str, code: Option<i32>) {
             crate::services::activity::stop_tracking(&state, id);
         }
     }
+    if running.product == "player" {
+        let left = state.launch.running.lock().values().filter(|r| r.product == "player").count();
+        crate::services::tools::companions::on_game_exited(state, left);
+    }
     let code = code.unwrap_or(-1);
     tracing::info!(
         "Roblox exited: instance={id}, product={}, version={}, code={code}",
@@ -1063,6 +1069,10 @@ async fn prepare_and_spawn(
         if product == "player" {
             crate::services::activity::start_tracking(state, id, crate::services::activity::launch_context(options));
         }
+        if product == "player" {
+            crate::services::tools::companions::on_game_started(state);
+            crate::services::tools::sessions::on_game_started(state);
+        }
         if product == "player" && state.settings.get_bool("open-second-screen-on-launch") {
             crate::services::mission_control::open(state, Some(id));
         }
@@ -1214,9 +1224,68 @@ pub fn register(router: &mut Router) {
         });
 }
 
+/// 1 = kicked for being idle, 277 = lost connection. Bans, kicks by the game
+/// and server shutdowns are never rejoined.
+const REJOIN_CODES: [u64; 2] = [1, 277];
+const REJOIN_COOLDOWN: Duration = Duration::from_secs(90);
+
+/// Launch options that lead back to the server of an ended session.
+fn rejoin_options(session: &Value) -> Option<Value> {
+    if !session["disconnectCode"].as_u64().is_some_and(|c| REJOIN_CODES.contains(&c)) {
+        return None;
+    }
+    let place = session["placeId"].as_u64().filter(|p| *p > 0)?;
+    let text = |key: &str| session[key].as_str().filter(|s| !s.is_empty());
+    if let Some(code) = text("accessCode") {
+        return Some(json!({ "type": "privateServer", "placeId": place, "accessCode": code }));
+    }
+    if let Some(code) = text("linkCode") {
+        return Some(json!({ "type": "linkCode", "placeId": place, "linkCode": code }));
+    }
+    // A reserved server cannot be joined from outside; start the game again.
+    match text("jobId").filter(|_| session["serverType"] == "public") {
+        Some(job) => Some(json!({ "type": "gameJob", "placeId": place, "gameInstanceId": job })),
+        None => Some(json!({ "type": "game", "placeId": place })),
+    }
+}
+
+fn rejoin(state: &Arc<AppState>, id: &str, session: &Value) {
+    if !state.settings.get_bool("auto-rejoin") || !state.launch.is_running(id) {
+        return;
+    }
+    let Some(options) = rejoin_options(session) else { return };
+    {
+        let mut rejoined = state.launch.rejoined.lock();
+        if rejoined.get(id).is_some_and(|at| at.elapsed() < REJOIN_COOLDOWN) {
+            tracing::info!("Not rejoining {id}: disconnected again too soon");
+            return;
+        }
+        rejoined.insert(id.to_owned(), std::time::Instant::now());
+    }
+    tracing::info!("Rejoining after a disconnect: instance={id}, code={}", session["disconnectCode"]);
+    let (state, id) = (Arc::clone(state), id.to_owned());
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = launch_instance(&state, &id, Some(options), None).await {
+            tracing::warn!("Automatic rejoin failed: {} {}", error.code, error.details);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejoins_only_idle_and_lost_connections() {
+        let mut session = json!({ "placeId": 5, "jobId": "job", "serverType": "public", "disconnectCode": 277 });
+        assert_eq!(rejoin_options(&session).unwrap()["gameInstanceId"], "job");
+        session["accessCode"] = json!("code");
+        assert_eq!(rejoin_options(&session).unwrap()["type"], "privateServer");
+        for code in [json!(267), json!(600), Value::Null] {
+            session["disconnectCode"] = code;
+            assert!(rejoin_options(&session).is_none());
+        }
+    }
 
     #[test]
     fn launch_urls_match_electron() {
@@ -1245,6 +1314,10 @@ fn instance_name(instance: &Instance) -> &str {
 /// player leaves it.
 pub fn on_session_ended(state: &Arc<AppState>, session: &Value) {
     let id = session["instanceId"].as_str().unwrap_or("");
+    if session["reason"] == "disconnect" {
+        rejoin(state, id, session);
+        return;
+    }
     if session["reason"] != "leave" || !state.settings.get_bool("close-to-launcher") || !state.launch.is_running(id) {
         return;
     }

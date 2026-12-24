@@ -79,6 +79,10 @@ pub struct VersionInfo {
     pub version: String,
 }
 
+pub fn is_builtin_channel(name: &str) -> bool {
+    CHANNELS.iter().any(|(id, ..)| id.eq_ignore_ascii_case(name))
+}
+
 struct ChannelUnavailable;
 
 fn plain_http(state: &AppState) -> &reqwest::Client {
@@ -717,8 +721,10 @@ fn product_arg(product: Option<String>) -> String {
 
 pub fn register(router: &mut Router) {
     router
-        .handle("versions:getChannels", |_, _| async move {
-            Ok(CHANNELS.iter().map(|(id, name, description)| json!({ "id": id, "name": name, "description": description })).collect::<Vec<_>>())
+        .handle("versions:getChannels", |ctx, _| async move {
+            let builtin = CHANNELS.iter().map(|(id, name, description)| json!({ "id": id, "name": name, "description": description }));
+            let custom = crate::services::tools::channels::list(&ctx.state).into_iter().map(|id| json!({ "id": id, "name": id, "description": "" }));
+            Ok(builtin.chain(custom).collect::<Vec<_>>())
         })
         .handle("versions:getLatest", |ctx, args| async move {
             let channel: Option<String> = args.opt(0)?;

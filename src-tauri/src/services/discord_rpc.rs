@@ -295,6 +295,23 @@ fn send_activity(state: &Arc<AppState>, activity: Map<String, Value>, nonce: Str
     });
 }
 
+/// Stream mode: playing Roblox, without the game, buttons or launch data.
+fn private_activity(current: &Map<String, Value>) -> Map<String, Value> {
+    let mut a = Map::new();
+    a.insert("details".into(), json!("Playing Roblox"));
+    a.insert("largeImageKey".into(), json!(LAUNCHER_IMAGE));
+    a.insert("largeImageText".into(), json!("Gugu For Roblox"));
+    if let Some(started) = current.get("startTimestamp") {
+        a.insert("startTimestamp".into(), started.clone());
+    }
+    a
+}
+
+/// Sends the current presence again (stream mode was toggled).
+pub fn refresh(state: &Arc<AppState>) {
+    apply_activity(state);
+}
+
 /// `applyActivity`.
 fn apply_activity(state: &Arc<AppState>) {
     let (activity, nonce) = {
@@ -302,7 +319,8 @@ fn apply_activity(state: &Arc<AppState>) {
         let Some(current) = inner.current.clone().filter(|_| inner.connected) else { return };
         let nonce = uuid::Uuid::new_v4().to_string();
         inner.activity_nonce = Some(nonce.clone());
-        (current, nonce)
+        let hide = inner.in_game && state.settings.get_bool("stream-mode");
+        (if hide { private_activity(&current) } else { current }, nonce)
     };
     send_activity(state, activity, nonce);
 }

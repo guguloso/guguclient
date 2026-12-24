@@ -15,6 +15,50 @@ function handler() {
   return null;
 }
 const IPC_HANDLER_SCHEMA = {
+  tools: {
+    /** Roblox's in-game settings (GlobalBasicSettings) */
+    getRobloxSettings: handler(),
+    /** Change some of them; refused while Roblox is open */
+    setRobloxSettings: handler(),
+    /** Read-only lock on the settings file */
+    lockRobloxSettings: handler(),
+    /** Put back the file from before the first edit */
+    restoreRobloxSettings: handler(),
+    /** Open Roblox clients with uptime and memory */
+    getSessions: handler(),
+    /** Close one client by pid */
+    closeSession: handler(),
+    /** Arrange client windows in a grid */
+    tileSessions: handler(),
+    /** Whether Roblox's own captures are blocked */
+    getCaptureBlock: handler(),
+    /** Block or allow Roblox's own captures */
+    setCaptureBlock: handler(),
+    /** Delete logs older than N days */
+    cleanLogs: handler(),
+    /** Choose a program to open with the game */
+    pickCompanion: handler(),
+    /** FastFlags Roblox accepts locally, or null */
+    getFlagAllowlist: handler(),
+    /** Other launchers with flags to import */
+    getFlagSources: handler(),
+    /** Read flags from a launcher or a picked file */
+    importFlags: handler(),
+    /** Named FastFlag profiles */
+    getFlagProfiles: handler(),
+    /** Save a FastFlag profile */
+    saveFlagProfile: handler(),
+    /** Delete a FastFlag profile */
+    deleteFlagProfile: handler(),
+    /** City and country of public servers */
+    getServerRegions: handler(),
+    /** Desktop shortcut to an experience */
+    createShortcut: handler(),
+    /** Add a Roblox deployment channel */
+    addChannel: handler(),
+    /** Self-check of the launcher */
+    runDoctor: handler()
+  },
   auth: {
     /** Check if user is authenticated */
     isAuthenticated: handler(),

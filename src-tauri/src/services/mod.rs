@@ -51,6 +51,7 @@ pub mod running;
 pub mod settings;
 pub mod social;
 pub mod thumbnails;
+pub mod tools;
 pub mod trades;
 pub mod trade_links;
 pub mod updater;
@@ -110,4 +111,5 @@ pub fn register_all(router: &mut Router) {
     metadata::register(router);
     updater::register(router);
     agreements::register(router);
+    tools::register(router);
 }

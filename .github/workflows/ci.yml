@@ -38,6 +38,13 @@ jobs:
       - name: Build release
         run: cargo build --release --features custom-protocol
 
+      - name: Test and build installer
+        working-directory: setup
+        run: |
+          cargo test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release
+
       - name: Upload executable
         uses: actions/upload-artifact@v4
         with:

@@ -41,6 +41,14 @@
   "allow-analytics-collection": false,
   "ads-optimization": true,
   "show-item-values": true,
+  "auto-rejoin": false,
+  "auto-tile-windows": false,
+  "companion-apps": [],
+  "custom-channels": [],
+  "log-retention-days": 0,
+  "notify-server-region": false,
+  "server-regions": false,
+  "stream-mode": false,
   "launcher-resolution-main": { "width": 1400, "height": 800, "maximized": false, "fullscreen": false },
   "second-screen-placement": { "x": null, "y": null }
 }
